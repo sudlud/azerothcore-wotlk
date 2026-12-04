@@ -45,6 +45,13 @@ std::map<std::pair<uint32, uint32>, FireworkShow const *> const FireworkShowStor
     { { MAP_OUTLAND,          AREA_SHATTRATH_CITY     }, &fireworkShowShattrath    },
 };
 
+static uint32 GetMsSinceFullHour()
+{
+    tzset(); // set timezone for localtime_r() -> fix issues due to daylight time
+    tm local_tm = Acore::Time::TimeBreakdown();
+    return (local_tm.tm_min * MINUTE + local_tm.tm_sec) * IN_MILLISECONDS;
+}
+
 struct go_firework_show : public GameObjectAI
 {
     go_firework_show(GameObject* go) : GameObjectAI(go)
@@ -66,47 +73,43 @@ struct go_firework_show : public GameObjectAI
 
         StopShow();
 
-        _scheduler.Schedule(Milliseconds(4200), [this](TaskContext context)
+        if (!_show || !_show->schedule.entries || !_show->schedule.size ||
+            !_show->spawns.entries || !_show->spawns.size)
+            return;
+
+        ScheduleShow();
+    }
+
+    void ScheduleShow()
+    {
+        uint32 elapsedMs = GetMsSinceFullHour();
+        if (elapsedMs < _show->schedule.entries[_show->schedule.size - 1].timestamp)
+            StartShow(elapsedMs);
+        else
+            WaitForNextHour(elapsedMs);
+    }
+
+    void WaitForNextHour(uint32 elapsedMs)
+    {
+        _scheduler.Schedule(Milliseconds(HOUR * IN_MILLISECONDS - elapsedMs), [this](TaskContext /*context*/)
             {
-                // check for show start
-                if (!_showRunning)
-                {
-                    tzset(); // set timezone for localtime_r() -> fix issues due to daylight time
-                    tm local_tm = Acore::Time::TimeBreakdown();
-
-                    // each show runs approx. 12 minutes
-                    // and starts at the full hour
-                    if ((local_tm.tm_min >= 0) && (local_tm.tm_min < 12))
-                    {
-                        StartShow(local_tm.tm_min);
-                    }
-                }
-
-                context.Repeat();
+                ScheduleShow();
             });
     }
 
     // provide start offset to handle a "late start"
     // e.g. if the gameobject is spawned later then the desired start time
-    void StartShow(int minutesOffset)
+    void StartShow(uint32 elapsedMs)
     {
-        if (!_show || !_show->schedule.entries || !_show->schedule.size || !_show->spawns.entries || !_show->spawns.size)
-            return;
-
         _curIdx = 0;
         _showRunning = true;
         me->setActive(true);
 
-        // fast-forward show if we've got a late start
-        if (minutesOffset > 0)
-        {
-            int ts = 0;
-            do {
-                ts = _show->schedule.entries[_curIdx].timestamp;
-            } while ((ts <= (minutesOffset * MINUTE * IN_MILLISECONDS)) && (++_curIdx < _show->schedule.size));
-        }
+        while (_show->schedule.entries[_curIdx].timestamp < elapsedMs && _curIdx + 1 < _show->schedule.size)
+            ++_curIdx;
 
-        _scheduler.Schedule(0s, [this](TaskContext context)
+        uint32 delayMs = _show->schedule.entries[_curIdx].timestamp - elapsedMs;
+        _scheduler.Schedule(Milliseconds(delayMs), [this](TaskContext context)
             {
                 int32 dt = 0;
                 do {
@@ -116,7 +119,10 @@ struct go_firework_show : public GameObjectAI
                 if (0 < dt)
                     context.Repeat(Milliseconds(dt));
                 else
+                {
                     StopShow();
+                    WaitForNextHour(GetMsSinceFullHour());
+                }
             });
     }
 
