@@ -15,8 +15,8 @@
  * with this program. If not, see <http://www.gnu.org/licenses/>.
  */
 
-#include "AreaDefines.h"
 #include "firework_show.h"
+#include "AreaDefines.h"
 #include "firework_show_BootyBay.h"
 #include "firework_show_Exodar.h"
 #include "firework_show_Ironforge.h"
