@@ -45,19 +45,13 @@ std::map<std::pair<uint32, uint32>, FireworkShow const *> const FireworkShowStor
     { { MAP_OUTLAND,          AREA_SHATTRATH_CITY     }, &fireworkShowShattrath    },
 };
 
-static uint32 GetMsSinceFullHour()
-{
-    tzset(); // set timezone for localtime_r() -> fix issues due to daylight time
-    tm local_tm = Acore::Time::TimeBreakdown();
-    return (local_tm.tm_min * MINUTE + local_tm.tm_sec) * IN_MILLISECONDS;
-}
-
 struct go_firework_show : public GameObjectAI
 {
     go_firework_show(GameObject* go) : GameObjectAI(go)
     {
         _curIdx = 0;
         _showRunning = false;
+        _lastShowHour = -1;
         _show = nullptr;
 
         InitShow();
@@ -82,16 +76,21 @@ struct go_firework_show : public GameObjectAI
 
     void ScheduleShow()
     {
-        uint32 elapsedMs = GetMsSinceFullHour();
-        if (elapsedMs < _show->schedule.entries[_show->schedule.size - 1].timestamp)
-            StartShow(elapsedMs);
-        else
-            WaitForNextHour(elapsedMs);
-    }
+        tzset(); // set timezone for localtime_r() -> fix issues due to daylight time
+        tm local_tm = Acore::Time::TimeBreakdown();
+        uint32 elapsedMs = (local_tm.tm_min * MINUTE + local_tm.tm_sec) * IN_MILLISECONDS;
+        int32 hour = local_tm.tm_yday * 24 + local_tm.tm_hour;
 
-    void WaitForNextHour(uint32 elapsedMs)
-    {
-        _scheduler.Schedule(Milliseconds(HOUR * IN_MILLISECONDS - elapsedMs), [this](TaskContext /*context*/)
+        if (hour != _lastShowHour && elapsedMs < _show->schedule.entries[_show->schedule.size - 1].timestamp)
+        {
+            _lastShowHour = hour;
+            StartShow(elapsedMs);
+            return;
+        }
+
+        // keep polling the clock, the scheduler stands still while no player is near
+        uint32 waitMs = std::min<uint32>(HOUR * IN_MILLISECONDS - elapsedMs, 5000);
+        _scheduler.Schedule(Milliseconds(waitMs), [this](TaskContext /*context*/)
             {
                 ScheduleShow();
             });
@@ -121,7 +120,7 @@ struct go_firework_show : public GameObjectAI
                 else
                 {
                     StopShow();
-                    WaitForNextHour(GetMsSinceFullHour());
+                    ScheduleShow();
                 }
             });
     }
@@ -212,6 +211,7 @@ private:
     TaskScheduler _scheduler;
     uint32_t _curIdx;
     bool _showRunning;
+    int32 _lastShowHour;
     FireworkShow const * _show;
 };
 
