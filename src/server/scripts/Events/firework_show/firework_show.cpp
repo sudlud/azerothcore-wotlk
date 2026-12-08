@@ -67,8 +67,7 @@ struct go_firework_show : public GameObjectAI
 
         StopShow();
 
-        if (!_show || !_show->schedule.entries || !_show->schedule.size ||
-            !_show->spawns.entries || !_show->spawns.size)
+        if (!_show || !_show->schedule.entries || !_show->schedule.size || !_show->spawns.entries || !_show->spawns.size)
             return;
 
         ScheduleShow();
