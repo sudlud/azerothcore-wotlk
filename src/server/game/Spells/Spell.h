@@ -505,9 +505,11 @@ public:
     void CheckSrc() { if (!m_targets.HasSrc()) m_targets.SetSrc(*m_caster); }
     void CheckDst() { if (!m_targets.HasDst()) m_targets.SetDst(*m_caster); }
 
-    static void WriteCastResultInfo(WorldPacket& data, Player* caster, SpellInfo const* spellInfo, uint8 castCount, SpellCastResult result, SpellCustomErrors customError);
-    static void SendCastResult(Player* caster, SpellInfo const* spellInfo, uint8 castCount, SpellCastResult result, SpellCustomErrors customError = SPELL_CUSTOM_ERROR_NONE);
-    void SendCastResult(SpellCastResult result);
+    static void WriteCastResultInfo(WorldPacket& data, Player* caster, SpellInfo const* spellInfo, uint8 castCount,
+        SpellCastResult result, SpellCustomErrors customError, uint32* param1 = nullptr, uint32* param2 = nullptr);
+    static void SendCastResult(Player* caster, SpellInfo const* spellInfo, uint8 castCount, SpellCastResult result,
+        SpellCustomErrors customError = SPELL_CUSTOM_ERROR_NONE, uint32* param1 = nullptr, uint32* param2 = nullptr);
+    void SendCastResult(SpellCastResult result, uint32* param1 = nullptr, uint32* param2 = nullptr);
     void SendPetCastResult(SpellCastResult result);
     void SendSpellStart();
     void SendSpellGo();
@@ -534,7 +536,8 @@ public:
 
     SpellInfo const* const m_spellInfo;
     Item* m_CastItem;
-    Item* m_weaponItem;
+    // Caster's weapon at CheckItems() time, kept by GUID: the item may be destroyed before the proc reads it
+    ObjectGuid m_weaponItemGUID;
     ObjectGuid m_castItemGUID;
     uint8 m_cast_count;
     uint32 m_glyphIndex;

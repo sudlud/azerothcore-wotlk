@@ -15,8 +15,9 @@
  * with this program. If not, see <http://www.gnu.org/licenses/>.
  */
 
-#include "Player.h"
 #include "WorldConfig.h"
+#include "Player.h"
+#include <cmath>
 
 void WorldConfig::BuildConfigCache()
 {
@@ -49,6 +50,31 @@ void WorldConfig::BuildConfigCache()
     SetConfigValue<float>(RATE_DROP_ITEM_REFERENCED_AMOUNT, "Rate.Drop.Item.ReferencedAmount", 1.0f);
     SetConfigValue<float>(RATE_DROP_ITEM_GROUP_AMOUNT, "Rate.Drop.Item.GroupAmount", 1.0f);
     SetConfigValue<float>(RATE_DROP_MONEY, "Rate.Drop.Money", 1.0f);
+
+    SetConfigValue<float>(RATE_MINING_DROP_AMOUNT, "Rate.Mining.DropAmount", 1.0f,
+        ConfigValueCache::Reloadable::Yes,
+        [](float const& value) { return std::isfinite(value) && value > 0.0f; }, "a finite value > 0");
+    SetConfigValue<float>(RATE_HERBALISM_DROP_AMOUNT, "Rate.Herbalism.DropAmount", 1.0f,
+        ConfigValueCache::Reloadable::Yes,
+        [](float const& value) { return std::isfinite(value) && value > 0.0f; }, "a finite value > 0");
+    SetConfigValue<float>(RATE_SKINNING_DROP_AMOUNT, "Rate.Skinning.DropAmount", 1.0f,
+        ConfigValueCache::Reloadable::Yes,
+        [](float const& value) { return std::isfinite(value) && value > 0.0f; }, "a finite value > 0");
+    SetConfigValue<float>(RATE_FISHING_DROP_AMOUNT, "Rate.Fishing.DropAmount", 1.0f,
+        ConfigValueCache::Reloadable::Yes,
+        [](float const& value) { return std::isfinite(value) && value > 0.0f; }, "a finite value > 0");
+    SetConfigValue<float>(RATE_MILLING_DROP_AMOUNT, "Rate.Milling.DropAmount", 1.0f,
+        ConfigValueCache::Reloadable::Yes,
+        [](float const& value) { return std::isfinite(value) && value > 0.0f; }, "a finite value > 0");
+    SetConfigValue<float>(RATE_PROSPECTING_DROP_AMOUNT, "Rate.Prospecting.DropAmount", 1.0f,
+        ConfigValueCache::Reloadable::Yes,
+        [](float const& value) { return std::isfinite(value) && value > 0.0f; }, "a finite value > 0");
+    SetConfigValue<float>(RATE_DISENCHANTING_DROP_AMOUNT, "Rate.Disenchanting.DropAmount", 1.0f,
+        ConfigValueCache::Reloadable::Yes,
+        [](float const& value) { return std::isfinite(value) && value > 0.0f; }, "a finite value > 0");
+    SetConfigValue<float>(RATE_PICKPOCKETING_DROP_AMOUNT, "Rate.Pickpocketing.DropAmount", 1.0f,
+        ConfigValueCache::Reloadable::Yes,
+        [](float const& value) { return std::isfinite(value) && value > 0.0f; }, "a finite value > 0");
 
     SetConfigValue<float>(RATE_REWARD_QUEST_MONEY, "Rate.RewardQuestMoney", 1.0f);
     SetConfigValue<float>(RATE_REWARD_BONUS_MONEY, "Rate.RewardBonusMoney", 1.0f);
@@ -449,6 +475,7 @@ void WorldConfig::BuildConfigCache()
     SetConfigValue<uint32>(CONFIG_BATTLEGROUND_QUEUE_ANNOUNCER_TIMER, "Battleground.QueueAnnouncer.Timer", 30000);
     SetConfigValue<bool>(CONFIG_BATTLEGROUND_STORE_STATISTICS_ENABLE, "Battleground.StoreStatistics.Enable", false);
     SetConfigValue<bool>(CONFIG_BATTLEGROUND_TRACK_DESERTERS, "Battleground.TrackDeserters.Enable", false);
+    SetConfigValue<bool>(CONFIG_BATTLEGROUND_WAIT_FOR_PENDING_INVITES, "Battleground.WaitForPendingInvites", true);
     SetConfigValue<uint32>(CONFIG_BATTLEGROUND_PREMATURE_FINISH_TIMER, "Battleground.PrematureFinishTimer", 300000);
     SetConfigValue<uint32>(CONFIG_BATTLEGROUND_INVITATION_TYPE, "Battleground.InvitationType", 0);
     SetConfigValue<uint32>(CONFIG_BATTLEGROUND_PREMADE_GROUP_WAIT_FOR_MATCH, "Battleground.PremadeGroupWaitForMatch", 1800000);
