@@ -27,9 +27,13 @@
 #include "firework_show_Teldrassil.h"
 #include "firework_show_ThunderBluff.h"
 #include "firework_show_Undercity.h"
+#include "GameEventMgr.h"
 #include "GameObjectAI.h"
 #include "GameObjectScript.h"
+#include "GameTime.h"
+#include "LockedQueue.h"
 #include "Timer.h"
+#include "WorldScript.h"
 
 // <mapId, zoneId>, show
 std::map<std::pair<uint32, uint32>, FireworkShow const *> const FireworkShowStore = {
@@ -44,6 +48,10 @@ std::map<std::pair<uint32, uint32>, FireworkShow const *> const FireworkShowStor
     { { MAP_OUTLAND,          AREA_THE_EXODAR         }, &fireworkShowExodar       },
     { { MAP_OUTLAND,          AREA_SHATTRATH_CITY     }, &fireworkShowShattrath    },
 };
+
+// controllers run on map threads, but a game event start reaches into every map and every online
+// player, so FireworkShowGobletsWorldScript starts it from the world thread
+static LockedQueue<uint16> GobletEventQueue;
 
 struct go_firework_show : public GameObjectAI
 {
@@ -128,15 +136,7 @@ struct go_firework_show : public GameObjectAI
     {
         if (_showRunning)
         {
-            // Trigger SAI to spawn 'Toasting Goblets' on show end
-            std::list<GameObject*> _goList;
-            me->GetGameObjectListWithEntryInGrid(_goList, GO_TOASTING_GOBLET, 1420.0f);
-
-            for (std::list<GameObject*>::const_iterator itr = _goList.begin(); itr != _goList.end(); ++itr)
-            {
-                if (GameObjectAI* ai = (*itr)->AI())
-                    ai->SetData(0, 1);
-            }
+            GobletEventQueue.add(_show->gobletEventId);
 
             // Trigger SAI to make Revelers cheer on show end
             for (uint32 i = 0; i < COUNT_REVELER_ID; i++)
@@ -214,8 +214,53 @@ private:
     FireworkShow const * _show;
 };
 
+class FireworkShowGobletsWorldScript : public WorldScript
+{
+public:
+    FireworkShowGobletsWorldScript() : WorldScript("FireworkShowGobletsWorldScript", {WORLDHOOK_ON_UPDATE}) { }
+
+    void OnUpdate(uint32 /*diff*/) override
+    {
+        Seconds now = GameTime::GetGameTime();
+
+        uint16 eventId;
+        while (GobletEventQueue.next(eventId))
+        {
+            GameEventMgr::GameEventDataMap const& events = sGameEventMgr->GetEventMap();
+            if (eventId >= events.size())
+                continue;
+
+            // starting it again would spawn every goblet twice, a running event only gets its end moved
+            if (!sGameEventMgr->IsActiveEvent(eventId))
+                sGameEventMgr->StartEvent(eventId);
+
+            // internal events never stop on their own, their length is how long the goblets stay
+            _eventEnds[eventId] = now + Minutes(events[eventId].Length);
+        }
+
+        for (auto itr = _eventEnds.begin(); itr != _eventEnds.end();)
+        {
+            if (itr->second > now)
+            {
+                ++itr;
+                continue;
+            }
+
+            if (sGameEventMgr->IsActiveEvent(itr->first))
+                sGameEventMgr->StopEvent(itr->first);
+
+            itr = _eventEnds.erase(itr);
+        }
+    }
+
+private:
+    std::map<uint16, Seconds> _eventEnds;
+};
+
 void AddSC_event_firework_show_scripts()
 {
     // Gameobjects
     RegisterGameObjectAI(go_firework_show);
+
+    new FireworkShowGobletsWorldScript();
 }

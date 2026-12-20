@@ -1427,7 +1427,8 @@ FireworkShow const fireworkShowSilvermoon =
     {
         NPC_BLOOD_ELF_REVELER,
         0
-    }
+    },
+    .gobletEventId = GAME_EVENT_TOASTING_GOBLETS_SILVERMOON
 };
 
 #endif

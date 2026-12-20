@@ -531,7 +531,8 @@ FireworkShow const fireworkShowBootyBay =
     {
         NPC_BOOTY_BAY_REVELER,
         0
-    }
+    },
+    .gobletEventId = GAME_EVENT_TOASTING_GOBLETS_BOOTY_BAY
 };
 
 #endif

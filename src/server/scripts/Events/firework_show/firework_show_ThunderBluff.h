@@ -1575,7 +1575,8 @@ FireworkShow const fireworkShowThunderBluff =
     {
         NPC_THUNDER_BLUFF_REVELER,
         0
-    }
+    },
+    .gobletEventId = GAME_EVENT_TOASTING_GOBLETS_THUNDER_BLUFF
 };
 
 #endif

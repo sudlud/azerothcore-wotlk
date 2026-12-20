@@ -46,8 +46,6 @@ enum eFireworks
     GO_FIREWORK_SHOW_TYPE_2_PURPLE      = 180740,
     GO_FIREWORK_SHOW_TYPE_1_PURPLE_BIG  = 180741,
 
-    GO_TOASTING_GOBLET                  = 180754,
-
     NPC_STORMWIND_REVELER               = 15694,
     NPC_THUNDER_BLUFF_REVELER           = 15719,
     NPC_BOOTY_BAY_REVELER               = 15723,
@@ -61,6 +59,20 @@ enum eFireworks
     NPC_BLOOD_ELF_REVELER               = 23045,
 
     COUNT_REVELER_ID                    = 2,
+};
+
+enum FireworkShowGameEvents
+{
+    GAME_EVENT_TOASTING_GOBLETS_IRONFORGE       = 191,
+    GAME_EVENT_TOASTING_GOBLETS_BOOTY_BAY       = 192,
+    GAME_EVENT_TOASTING_GOBLETS_UNDERCITY       = 193,
+    GAME_EVENT_TOASTING_GOBLETS_STORMWIND       = 194,
+    GAME_EVENT_TOASTING_GOBLETS_TELDRASSIL      = 195,
+    GAME_EVENT_TOASTING_GOBLETS_ORGRIMMAR       = 196,
+    GAME_EVENT_TOASTING_GOBLETS_THUNDER_BLUFF   = 197,
+    GAME_EVENT_TOASTING_GOBLETS_SILVERMOON      = 198,
+    GAME_EVENT_TOASTING_GOBLETS_EXODAR          = 199,
+    GAME_EVENT_TOASTING_GOBLETS_SHATTRATH       = 200,
 };
 
 struct FireworkShowGameobject
@@ -93,6 +105,7 @@ struct FireworkShow
         uint32 const size;
     } spawns;
     uint32 const revelerId[COUNT_REVELER_ID];
+    uint16 const gobletEventId;
 };
 
 #endif

@@ -1276,7 +1276,8 @@ FireworkShow const fireworkShowUndercity =
     {
         NPC_UNDERCITY_REVELER,
         0
-    }
+    },
+    .gobletEventId = GAME_EVENT_TOASTING_GOBLETS_UNDERCITY
 };
 
 #endif

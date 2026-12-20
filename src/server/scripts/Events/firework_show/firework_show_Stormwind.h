@@ -1654,7 +1654,8 @@ FireworkShow const fireworkShowStormwind =
     {
         NPC_STORMWIND_REVELER,
         0
-    }
+    },
+    .gobletEventId = GAME_EVENT_TOASTING_GOBLETS_STORMWIND
 };
 
 #endif

@@ -1617,7 +1617,8 @@ FireworkShow const fireworkShowOrgrimmar =
     {
         NPC_ORGRIMMAR_REVELER,
         0
-    }
+    },
+    .gobletEventId = GAME_EVENT_TOASTING_GOBLETS_ORGRIMMAR
 };
 
 #endif

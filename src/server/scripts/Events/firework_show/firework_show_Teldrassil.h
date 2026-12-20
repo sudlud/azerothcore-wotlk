@@ -1319,7 +1319,8 @@ FireworkShow const fireworkShowTeldrassil =
     {
         NPC_DARNASSUS_REVELER,
         0
-    }
+    },
+    .gobletEventId = GAME_EVENT_TOASTING_GOBLETS_TELDRASSIL
 };
 
 #endif

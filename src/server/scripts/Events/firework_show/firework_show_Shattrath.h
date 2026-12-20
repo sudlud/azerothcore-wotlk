@@ -1175,7 +1175,8 @@ FireworkShow const fireworkShowShattrath =
     {
         NPC_SCRYER_REVELER,
         NPC_ALDOR_REVELER
-    }
+    },
+    .gobletEventId = GAME_EVENT_TOASTING_GOBLETS_SHATTRATH
 };
 
 #endif
