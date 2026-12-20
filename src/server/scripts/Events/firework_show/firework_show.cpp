@@ -230,9 +230,8 @@ public:
             if (eventId >= events.size())
                 continue;
 
-            // starting it again would spawn every goblet twice, a running event only gets its end moved
-            if (!sGameEventMgr->IsActiveEvent(eventId))
-                sGameEventMgr->StartEvent(eventId);
+            // a running event only gets its end moved, starting it again would spawn every goblet twice
+            sGameEventMgr->StartInternalEvent(eventId);
 
             // internal events never stop on their own, their length is how long the goblets stay
             _eventEnds[eventId] = now + Minutes(events[eventId].Length);
