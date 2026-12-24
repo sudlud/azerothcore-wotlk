@@ -64,6 +64,7 @@
 #include "MapMgr.h"
 #include "MiscPackets.h"
 #include "MovementTypedefs.h"
+#include "MoveSpline.h"
 #include "ObjectAccessor.h"
 #include "ObjectMgr.h"
 #include "OutdoorPvP.h"
@@ -234,6 +235,7 @@ Player::Player(WorldSession* session): Unit(), m_mover(this), _cinematicMgr(*thi
     m_bMustDelayTeleport = false;
     m_bHasDelayedTeleport = false;
     teleportStore_options = 0;
+    _teleportDestInstanceId = 0;
     m_canTeleport = false;
     m_canKnockback = false;
 
@@ -347,6 +349,7 @@ Player::Player(WorldSession* session): Unit(), m_mover(this), _cinematicMgr(*thi
     // Player summoning
     m_summon_expire = 0;
     m_summon_mapid = 0;
+    SummonInstanceId = 0;
     m_summon_x = 0.0f;
     m_summon_y = 0.0f;
     m_summon_z = 0.0f;
@@ -802,7 +805,7 @@ bool Player::StoreNewItemInBestSlots(uint32 titem_id, uint32 titem_amount)
     return false;
 }
 
-void Player::SendMirrorTimer(MirrorTimerType Type, uint32 MaxValue, uint32 CurrentValue, int32 Regen)
+void Player::SendMirrorTimer(MirrorTimerType Type, uint32 MaxValue, uint32 CurrentValue, int32 Regen, uint32 SpellId)
 {
     if (int(MaxValue) == DISABLED_MIRROR_TIMER)
     {
@@ -810,13 +813,54 @@ void Player::SendMirrorTimer(MirrorTimerType Type, uint32 MaxValue, uint32 Curre
             StopMirrorTimer(Type);
         return;
     }
-    SendDirectMessage(WorldPackets::Misc::StartMirrorTimer(Type, CurrentValue, MaxValue, Regen, 0, 0).Write());
+    WorldPackets::Misc::StartMirrorTimer packet(Type, CurrentValue, MaxValue, Regen, false, SpellId);
+    SendDirectMessage(packet.Write());
 }
 
 void Player::StopMirrorTimer(MirrorTimerType Type)
 {
     m_MirrorTimer[Type] = DISABLED_MIRROR_TIMER;
     SendDirectMessage(WorldPackets::Misc::StopMirrorTimer(Type).Write());
+}
+
+void Player::UpdateFeignDeathTimer()
+{
+    // SendInitialPacketsAfterAddToMap sends it for an aura loaded at login
+    if (!IsInWorld())
+        return;
+
+    for (AuraEffect const* aurEff : GetAuraEffectsByType(SPELL_AURA_FEIGN_DEATH))
+    {
+        Aura const* aura = aurEff->GetBase();
+        if (aura->IsPermanent())
+            continue;
+
+        SendMirrorTimer(FEIGN_DEATH_TIMER, aura->GetMaxDuration(), aura->GetDuration(), -1, aura->GetId());
+        return;
+    }
+
+    StopMirrorTimer(FEIGN_DEATH_TIMER);
+}
+
+bool Player::IsMirrorTimerActive(MirrorTimerType type) const
+{
+    // The aura keeps the time of this one
+    if (type == FEIGN_DEATH_TIMER)
+        return HasAuraType(SPELL_AURA_FEIGN_DEATH);
+
+    if (m_MirrorTimer[type] == DISABLED_MIRROR_TIMER)
+        return false;
+
+    // Out of the water these two timers only recover
+    switch (type)
+    {
+        case FATIGUE_TIMER:
+            return (m_MirrorTimerFlags & UNDERWATER_INDARKWATER) != 0;
+        case BREATH_TIMER:
+            return (m_MirrorTimerFlags & UNDERWATER_INWATER) != 0;
+        default:
+            return true;
+    }
 }
 
 bool Player::IsImmuneToEnvironmentalDamage()
@@ -1231,7 +1275,7 @@ bool Player::BuildEnumData(PreparedQueryResult result, WorldPacket* data)
     *data << uint32(fields[16].Get<uint32>());                 // guild id
 
     if (playerFlags & PLAYER_FLAGS_RESTING)
-        playerFlags |= CHARACTER_FLAG_RESTING;
+        charFlags |= CHARACTER_FLAG_RESTING;
     if (atLoginFlags & AT_LOGIN_RESURRECT)
         playerFlags &= ~PLAYER_FLAGS_GHOST;
     if (playerFlags & PLAYER_FLAGS_HIDE_HELM)
@@ -1404,15 +1448,19 @@ uint8 Player::GetChatTag() const
 
 void Player::SendTeleportAckPacket()
 {
+    // A new near teleport replaces one the client has not acked yet: its pending state now holds movement back
+    _nearTeleportAckCounter = GetSession()->GetOrderCounter();
+    _nearTeleportAckOverdue = false;
+
     WorldPacket data(MSG_MOVE_TELEPORT_ACK, 41);
     data << GetPackGUID();
-    data << GetSession()->GetOrderCounter(); // movement counter
+    data << _nearTeleportAckCounter; // movement counter
     BuildMovementPacket(&data);
     SendDirectMessage(&data);
     GetSession()->IncrementOrderCounter();
 }
 
-bool Player::TeleportTo(uint32 mapid, float x, float y, float z, float orientation, uint32 options /*= 0*/, Unit* target /*= nullptr*/, bool newInstance /*= false*/)
+bool Player::TeleportTo(uint32 mapid, float x, float y, float z, float orientation, uint32 options /*= 0*/, Unit* target /*= nullptr*/, bool newInstance /*= false*/, uint32 instanceId /*= 0*/)
 {
     if (!MapMgr::IsValidMapCoord(mapid, x, y, z, orientation))
     {
@@ -1526,6 +1574,7 @@ bool Player::TeleportTo(uint32 mapid, float x, float y, float z, float orientati
             SetSemaphoreTeleportNear(GameTime::GetGameTime().count());
             //lets save teleport destination for player
             teleportStore_dest = WorldLocation(mapid, x, y, z, orientation);
+            _teleportDestInstanceId = instanceId;
             teleportStore_options = options;
             return true;
         }
@@ -1546,6 +1595,7 @@ bool Player::TeleportTo(uint32 mapid, float x, float y, float z, float orientati
 
         // this will be used instead of the current location in SaveToDB
         teleportStore_dest = WorldLocation(mapid, x, y, z, orientation);
+        _teleportDestInstanceId = instanceId;
         SetFallInformation(GameTime::GetGameTime().count(), z);
 
         // code for finish transfer called in WorldSession::HandleMovementOpcodes()
@@ -1607,6 +1657,7 @@ bool Player::TeleportTo(uint32 mapid, float x, float y, float z, float orientati
                 SetSemaphoreTeleportFar(GameTime::GetGameTime().count());
                 //lets save teleport destination for player
                 teleportStore_dest = WorldLocation(mapid, x, y, z, orientation);
+                _teleportDestInstanceId = instanceId;
                 teleportStore_options = options;
                 return true;
             }
@@ -1632,6 +1683,8 @@ bool Player::TeleportTo(uint32 mapid, float x, float y, float z, float orientati
             RemoveAurasWithInterruptFlags(AURA_INTERRUPT_FLAG_CHANGE_MAP | AURA_INTERRUPT_FLAG_MOVE | AURA_INTERRUPT_FLAG_TURNING);
 
             SetMapChangeOrderCounter();
+            // the map change replaces a near teleport the client has not acked yet
+            SetNearTeleportAckOverdue(false);
 
             if (!GetSession()->PlayerLogout())
             {
@@ -1649,6 +1702,7 @@ bool Player::TeleportTo(uint32 mapid, float x, float y, float z, float orientati
                 oldmap->RemovePlayerFromMap(this, false);
 
             teleportStore_dest = WorldLocation(mapid, x, y, z, orientation);
+            _teleportDestInstanceId = instanceId;
             SetFallInformation(GameTime::GetGameTime().count(), z);
             // if the player is saved before worldportack (at logout for example)
             // this will be used instead of the current location in SaveToDB
@@ -2298,7 +2352,7 @@ void Player::SetGameMaster(bool on)
         }
         if (HasByteFlag(UNIT_FIELD_BYTES_2, 1, UNIT_BYTE2_FLAG_FFA_PVP))
         {
-            RemoveByteFlag(UNIT_FIELD_BYTES_2, 1, UNIT_BYTE2_FLAG_FFA_PVP);
+            SetPvPStateFlag(UNIT_BYTE2_FLAG_FFA_PVP, false);
             sScriptMgr->OnPlayerFfaPvpStateUpdate(this, false);
         }
         ResetContestedPvP();
@@ -2331,7 +2385,7 @@ void Player::SetGameMaster(bool on)
         {
             if (!HasByteFlag(UNIT_FIELD_BYTES_2, 1, UNIT_BYTE2_FLAG_FFA_PVP))
             {
-                SetByteFlag(UNIT_FIELD_BYTES_2, 1, UNIT_BYTE2_FLAG_FFA_PVP);
+                SetPvPStateFlag(UNIT_BYTE2_FLAG_FFA_PVP, true);
                 sScriptMgr->OnPlayerFfaPvpStateUpdate(this, true);
             }
         }
@@ -2422,7 +2476,7 @@ void Player::RemoveFromGroup(Group* group, ObjectGuid guid, RemoveMethod method 
     }
 }
 
-void Player::SendLogXPGain(uint32 GivenXP, Unit* victim, uint32 BonusXP, bool recruitAFriend, float /*group_rate*/)
+void Player::SendLogXPGain(uint32 GivenXP, Unit* victim, uint32 BonusXP, bool recruitAFriend, float group_rate)
 {
     WorldPacket data(SMSG_LOG_XPGAIN, 22); // guess size?
     data << (victim ? victim->GetGUID() : ObjectGuid::Empty);   // guid
@@ -2431,10 +2485,8 @@ void Player::SendLogXPGain(uint32 GivenXP, Unit* victim, uint32 BonusXP, bool re
 
     if (victim)
     {
-        data << uint32(GivenXP);                            // experience without bonus
-
-        // should use group_rate here but can't figure out how
-        data << float(1);                                   // 1 - none 0 - 100% group bonus output
+        data << uint32(GivenXP);                            // experience without rested or RaF bonus
+        data << float(group_rate);                          // group factor: above 1 group bonus, below 1 raid penalty
     }
 
     data << uint8(recruitAFriend ? 1 : 0);                  // does the GivenXP include a RaF bonus?
@@ -2633,6 +2685,7 @@ void Player::GiveLevel(uint8 level)
             }
 
     SendQuestGiverStatusMultiple();
+    UpdateForQuestWorldObjects();
 
     sScriptMgr->OnPlayerLevelChanged(this, oldLevel);
 }
@@ -2816,7 +2869,8 @@ void Player::InitStatsForLevel(bool reapplyMods)
     RemoveStandFlags(UNIT_STAND_FLAGS_ALL);                 // one form stealth modified bytes
     if (HasByteFlag(UNIT_FIELD_BYTES_2, 1, UNIT_BYTE2_FLAG_FFA_PVP))
     {
-        RemoveByteFlag(UNIT_FIELD_BYTES_2, 1, UNIT_BYTE2_FLAG_FFA_PVP | UNIT_BYTE2_FLAG_SANCTUARY);
+        SetPvPStateFlag(UNIT_BYTE2_FLAG_FFA_PVP, false);
+        SetPvPStateFlag(UNIT_BYTE2_FLAG_SANCTUARY, false);
         sScriptMgr->OnPlayerFfaPvpStateUpdate(this, false);
 
     }
@@ -3019,11 +3073,12 @@ void Player::SendNewMail()
     SendDirectMessage(&data);
 
     // The client caches its inbox and refuses to re-query it more than once a minute, so a mailbox
-    // opened inside that window still shows the old list. Pushing the inbox refreshes it in place.
+    // opened inside that window still shows the old list. Pushing the inbox refreshes it in place,
+    // keeping the mail the client shows where it is.
     // Only when in world: _LoadInventory mails problematic items during login, and that must not
     // push a mail list to a client that has not finished logging in yet.
     if (IsInWorld() && sWorld->getBoolConfig(CONFIG_MAIL_PUSH_INBOX_ON_DELIVERY))
-        GetSession()->SendMailList();
+        GetSession()->SendMailList(true);
 }
 
 void Player::AddNewMailDeliverTime(time_t deliver_time)
@@ -3140,8 +3195,7 @@ void Player::_removeTalentAurasAndSpells(uint32 spellId)
     for (uint8 i = 0; i < MAX_SPELL_EFFECTS; ++i)
     {
         // pussywizard: remove pet auras
-        if (PetAura const* petSpell = sSpellMgr->GetPetAura(spellId, i))
-            RemovePetAura(petSpell);
+        RemovePetAura(spellId, i);
 
         // pussywizard: remove all triggered auras
         if (spellInfo->Effects[i].TriggerSpell > 0)
@@ -3605,8 +3659,7 @@ void Player::removeSpell(uint32 spell_id, uint8 removeSpecMask, bool onlyTempora
     for (uint8 i = 0; i < MAX_SPELL_EFFECTS; ++i)
     {
         // pussywizard: remove pet auras
-        if (PetAura const* petSpell = sSpellMgr->GetPetAura(spell_id, i))
-            RemovePetAura(petSpell);
+        RemovePetAura(spell_id, i);
 
         // pussywizard: remove all triggered auras
         if (spellInfo->Effects[i].TriggerSpell > 0)
@@ -3742,7 +3795,7 @@ void Player::RemoveArenaSpellCooldowns(bool removeActivePetCooldowns)
     SpellHistory::Clock::time_point const longCooldownEnd = GameTime::GetSystemTime() + 10min;
     GetSpellHistory()->ResetCooldowns([longCooldownEnd](SpellHistory::CooldownStorageType::iterator itr) -> bool
     {
-        SpellInfo const* spellInfo = sSpellMgr->GetSpellInfo(itr->first);
+        SpellInfo const* spellInfo = sSpellMgr->GetSpellInfo(itr->first.SpellId);
         if (!spellInfo)
             return false;
 
@@ -4452,9 +4505,7 @@ void Player::BuildPlayerRepop()
     RemoveGhoul();
     SetUInt32Value(PLAYER_SELF_RES_SPELL, 0);
 
-    WorldPacket data(SMSG_PRE_RESURRECT, GetPackGUID().size());
-    data << GetPackGUID();
-    SendDirectMessage(&data);
+    SendPreResurrect();
     if (getRace(true) == RACE_NIGHTELF)
     {
         CastSpell(this, 20584, true);
@@ -4498,6 +4549,14 @@ void Player::BuildPlayerRepop()
     sScriptMgr->OnPlayerReleasedGhost(this);
 }
 
+// The client removes the missiles that are still flying at the player
+void Player::SendPreResurrect() const
+{
+    WorldPacket data(SMSG_PRE_RESURRECT, GetPackGUID().size());
+    data << GetPackGUID();
+    SendMessageToSet(&data, true);
+}
+
 static constexpr uint32 SPELL_DK_RAISE_ALLY = 46619;
 
 bool Player::IsGhouled() const
@@ -4517,6 +4576,10 @@ void Player::ResurrectPlayer(float restore_percent, bool applySickness)
         return;
 
     RemoveGhoul();
+
+    // A release has sent it already
+    if (!IsAlive() && !HasPlayerFlag(PLAYER_FLAGS_GHOST))
+        SendPreResurrect();
 
     WorldPacket data(SMSG_DEATH_RELEASE_LOC, 4 * 4);        // remove spirit healer position
     data << uint32(-1);
@@ -4626,6 +4689,11 @@ void Player::KillPlayer()
 
     if (corpseReclaimDelay >= 0)
         SendCorpseReclaimDelay(corpseReclaimDelay);
+
+    // The client shows where a release would lead only until the player is a ghost.
+    // The release itself chooses again, so the hook is not called here.
+    if (GraveyardStruct const* graveyard = GetReleaseGraveyard(false))
+        SendDeathReleaseLoc(*graveyard);
 
     sScriptMgr->OnPlayerJustDied(this);
     // don't create corpse at this moment, player might be falling
@@ -5005,6 +5073,33 @@ uint32 Player::_DurabilityRepair(uint16 pos, bool cost, float discountMod, bool 
     return TotalCost;
 }
 
+GraveyardStruct const* Player::GetReleaseGraveyard(bool callHook)
+{
+    if (Battleground* bg = GetBattleground())
+    {
+        // Arenas have no graveyards of their own
+        if (bg->isArena())
+            return sGraveyard->GetClosestGraveyard(this, GetBgTeamId(), false, callHook);
+
+        return bg->GetClosestGraveyard(this);
+    }
+
+    if (Battlefield* bf = sBattlefieldMgr->GetBattlefieldToZoneId(GetZoneId()))
+        return bf->GetClosestGraveyard(this);
+
+    return sGraveyard->GetClosestGraveyard(this, GetTeamId(), false, callHook);
+}
+
+void Player::SendDeathReleaseLoc(GraveyardStruct const& graveyard) const
+{
+    WorldPacket data(SMSG_DEATH_RELEASE_LOC, 4 * 4);        // show spirit healer position on map and minimap
+    data << graveyard.Map;
+    data << graveyard.x;
+    data << graveyard.y;
+    data << graveyard.z;
+    SendDirectMessage(&data);
+}
+
 void Player::RepopAtGraveyard()
 {
     // note: this can be called also when the player is alive
@@ -5023,18 +5118,7 @@ void Player::RepopAtGraveyard()
         SpawnCorpseBones();
     }
 
-    GraveyardStruct const* ClosestGrave = nullptr;
-
-    // Special handle for battleground maps
-    if (Battleground* bg = GetBattleground())
-        ClosestGrave = bg->GetClosestGraveyard(this);
-    else
-    {
-        if (sBattlefieldMgr->GetBattlefieldToZoneId(GetZoneId()))
-            ClosestGrave = sBattlefieldMgr->GetBattlefieldToZoneId(GetZoneId())->GetClosestGraveyard(this);
-        else
-            ClosestGrave = sGraveyard->GetClosestGraveyard(this, GetTeamId());
-    }
+    GraveyardStruct const* ClosestGrave = GetReleaseGraveyard();
 
     // stop countdown until repop
     m_deathTimer = 0;
@@ -5045,14 +5129,7 @@ void Player::RepopAtGraveyard()
     {
         TeleportTo(ClosestGrave->Map, ClosestGrave->x, ClosestGrave->y, ClosestGrave->z, GetOrientation());
         if (isDead())                                        // not send if alive, because it used in TeleportTo()
-        {
-            WorldPacket data(SMSG_DEATH_RELEASE_LOC, 4 * 4); // show spirit healer position on minimap
-            data << ClosestGrave->Map;
-            data << ClosestGrave->x;
-            data << ClosestGrave->y;
-            data << ClosestGrave->z;
-            SendDirectMessage(&data);
-        }
+            SendDeathReleaseLoc(*ClosestGrave);
     }
     else if (GetPositionZ() < GetMap()->GetMinHeight(GetPositionX(), GetPositionY()))
         TeleportTo(m_homebindMapId, m_homebindX, m_homebindY, m_homebindZ, GetOrientation());
@@ -5407,29 +5484,6 @@ float Player::GetExpertiseDodgeOrParryReduction(WeaponAttackType attType) const
             break;
     }
     return 0.0f;
-}
-
-float Player::OCTRegenHPPerSpirit()
-{
-    uint8 level = GetLevel();
-    uint32 pclass = getClass();
-
-    if (level > GT_MAX_LEVEL)
-        level = GT_MAX_LEVEL;
-
-    GtOCTRegenHPEntry     const* baseRatio = sGtOCTRegenHPStore.LookupEntry((pclass - 1) * GT_MAX_LEVEL + level - 1);
-    GtRegenHPPerSptEntry  const* moreRatio = sGtRegenHPPerSptStore.LookupEntry((pclass - 1) * GT_MAX_LEVEL + level - 1);
-    if (!baseRatio || !moreRatio)
-        return 0.0f;
-
-    // Formula from PaperDollFrame script
-    float spirit = GetStat(STAT_SPIRIT);
-    float baseSpirit = spirit;
-    if (baseSpirit > 50)
-        baseSpirit = 50;
-    float moreSpirit = spirit - baseSpirit;
-    float regen = (baseSpirit * baseRatio->ratio + moreSpirit * moreRatio->ratio) * 2;
-    return regen;
 }
 
 float Player::OCTRegenMPPerSpirit()
@@ -8470,7 +8524,8 @@ void Player::SendLoot(ObjectGuid guid, LootType loot_type)
             // the player whose group may loot the corpse
             Player* recipient = creature->GetLootRecipient();
             Group* recipientGroup = creature->GetLootRecipientGroup();
-            if (!recipient && !recipientGroup)
+            // anyone can skin a looted corpse, even if the player who looted it is offline
+            if (loot_type != LOOT_SKINNING && !recipient && !recipientGroup)
                 return;
 
             if (loot->loot_type == LOOT_NONE)
@@ -9978,7 +10033,7 @@ void Player::PetSpellInitialize()
     data << uint32(pet->GetDuration().count());
     data << uint8(pet->GetReactState());
     data << uint8(charmInfo->GetCommandState());
-    data << uint16(0); // Flags, mostly unknown
+    data << uint16(pet->HasActionsDisabled() ? PET_MODE_FLAG_DISABLE_ACTIONS : 0); // Flags, mostly unknown
 
     // action bar loop
     charmInfo->BuildActionBar(&data);
@@ -10009,6 +10064,27 @@ void Player::PetSpellInitialize()
     SendDirectMessage(&data);
 }
 
+namespace
+{
+// The client highlights the reaction and command buttons from this word
+void AppendCharmModes(WorldPacket& data, Unit const* charm, CharmInfo const* charmInfo)
+{
+    Creature const* creature = charm->ToCreature();
+    data << uint8(creature ? creature->GetReactState() : charmInfo->GetPlayerReactState());
+    data << uint8(charmInfo->GetCommandState());
+    data << uint16(0);                                      // flags
+}
+
+// The client drops the pet cooldowns it knows on every SMSG_PET_SPELLS and keeps only the ones listed there
+void AppendCharmCooldowns(WorldPacket& data, Unit const* charm)
+{
+    if (charm->IsCreature())
+        charm->GetSpellHistory()->WritePacket<Pet>(data);
+    else
+        data << uint8(0);                                   // the bar of a charmed player has no spells
+}
+}
+
 void Player::PossessSpellInitialize()
 {
     Unit* charm = GetCharm();
@@ -10027,12 +10103,12 @@ void Player::PossessSpellInitialize()
     data << charm->GetGUID();
     data << uint16(0);
     data << uint32(0);
-    data << uint32(0);
+    AppendCharmModes(data, charm, charmInfo);
 
     charmInfo->BuildActionBar(&data);
 
     data << uint8(0);                                       // spells count
-    data << uint8(0);                                       // cooldowns count
+    AppendCharmCooldowns(data, charm);
 
     SendDirectMessage(&data);
 }
@@ -10052,7 +10128,7 @@ void Player::VehicleSpellInitialize()
     // The following three segments are read by the client as one uint32
     data << uint8(vehicle->GetReactState());                // React State
     data << uint8(0);                                       // Command State
-    data << uint16(0x800);                                  // DisableActions (set for all vehicles)
+    data << uint16(PET_MODE_FLAG_DISABLE_ACTIONS);          // set for all vehicles
 
     for (uint32 i = 0; i < MAX_CREATURE_SPELLS; ++i)
     {
@@ -10118,10 +10194,7 @@ void Player::CharmSpellInitialize()
     data << uint16(0);
     data << uint32(0);
 
-    if (!charm->IsPlayer())
-        data << uint8(charm->ToCreature()->GetReactState()) << uint8(charmInfo->GetCommandState()) << uint16(0);
-    else
-        data << uint32(0);
+    AppendCharmModes(data, charm, charmInfo);
 
     charmInfo->BuildActionBar(&data);
 
@@ -10137,7 +10210,7 @@ void Player::CharmSpellInitialize()
         }
     }
 
-    data << uint8(0);                                       // cooldowns count
+    AppendCharmCooldowns(data, charm);
 
     SendDirectMessage(&data);
 }
@@ -10628,9 +10701,9 @@ bool Player::ActivateTaxiPathTo(std::vector<uint32> const& nodes, Creature* npc 
 
     uint32 sourcenode = nodes[0];
 
-    // starting node too far away (cheat?)
+    // starting node: a flight master's flights start at its own node, the one SendTaxiMenu sent to the client
     TaxiNodesEntry const* node = sTaxiNodesStore.LookupEntry(sourcenode);
-    if (!node)
+    if (!node || (npc && sourcenode != sObjectMgr->GetNearestTaxiNode(*npc, GetTeamId(true))))
     {
         GetSession()->SendActivateTaxiReply(ERR_TAXINOSUCHPATH);
         return false;
@@ -10658,6 +10731,7 @@ bool Player::ActivateTaxiPathTo(std::vector<uint32> const& nodes, Creature* npc 
     uint32 sourcepath = 0;
     uint32 totalcost = 0;
     uint32 firstcost = 0;
+    float discount = npc ? GetReputationPriceDiscount(npc) : 1.0f;
 
     uint32 prevnode = sourcenode;
     uint32 lastnode = 0;
@@ -10675,9 +10749,11 @@ bool Player::ActivateTaxiPathTo(std::vector<uint32> const& nodes, Creature* npc 
             return false;
         }
 
-        totalcost += cost;
+        // each hop is rounded on its own, as the client prices the route
+        uint32 hopcost = PlayerTaxi::GetDiscountedHopCost(cost, discount);
+        totalcost += hopcost;
         if (i == 1)
-            firstcost = cost;
+            firstcost = hopcost;
 
         if (prevnode == sourcenode)
             sourcepath = path;
@@ -10706,16 +10782,9 @@ bool Player::ActivateTaxiPathTo(std::vector<uint32> const& nodes, Creature* npc 
     uint32 money = GetMoney();
 
     if (npc)
-    {
-        float discount = GetReputationPriceDiscount(npc);
-        totalcost = uint32(ceil(totalcost * discount));
-        firstcost = uint32(ceil(firstcost * discount));
         m_taxi.SetFlightMasterFactionTemplateId(npc->GetFaction());
-    }
     else
-    {
         m_taxi.SetFlightMasterFactionTemplateId(0);
-    }
 
     if (money < totalcost)
     {
@@ -11075,7 +11144,11 @@ bool Player::BuyItemFromVendorSlot(ObjectGuid vendorguid, uint32 vendorslot, uin
         return false;
     }
 
-    VendorItemData const* vItems = GetSession()->GetCurrentVendor() ? sObjectMgr->GetNpcVendorItemList(GetSession()->GetCurrentVendor()) : creature->GetVendorItems();
+    // A list entry from a gossip option or a script applies only to the vendor it was sent for
+    uint32 const vendorEntry =
+        GetSession()->GetCurrentVendorGuid() == vendorguid ? GetSession()->GetCurrentVendor() : 0;
+    VendorItemData const* vItems =
+        vendorEntry ? sObjectMgr->GetNpcVendorItemList(vendorEntry) : creature->GetVendorItems();
     if (!vItems || vItems->Empty())
     {
         SendBuyError(BUY_ERR_CANT_FIND_ITEM, creature, item, 0);
@@ -11832,6 +11905,11 @@ void Player::SendInitialPacketsAfterAddToMap()
         SendDirectMessage(&setCompoundState);
     }
 
+    // The client enters the world without bars, also when it reconnects to a player that never left
+    UpdateMirrorTimers();
+    if (HasAuraType(SPELL_AURA_FEIGN_DEATH))
+        UpdateFeignDeathTimer();
+
     SendEnchantmentDurations();                             // must be after add to map
     SendItemDurations();                                    // must be after add to map
     SendQuestGiverStatusMultiple();
@@ -11968,7 +12046,8 @@ void Player::ApplyEquipCooldown(Item* pItem)
             continue;
 
         // Don't replace longer cooldowns by equip cooldown if we have any.
-        if (spellInfo && GetSpellHistory()->HasItemCooldown(spellData.SpellId, pItem->GetEntry()) && GetSpellHistory()->GetRemainingCooldown(spellInfo) > 30 * IN_MILLISECONDS)
+        if (spellInfo && GetSpellHistory()->HasItemCooldown(spellData.SpellId, pItem->GetEntry())
+            && GetSpellHistory()->GetRemainingCooldown(spellInfo, pItem->GetEntry()) > 30 * IN_MILLISECONDS)
             continue;
 
         // xinef: dont apply eqiup cooldown for spells with this attribute
@@ -11976,7 +12055,8 @@ void Player::ApplyEquipCooldown(Item* pItem)
             continue;
 
         GetSpellHistory()->AddCooldown(spellData.SpellId, pItem->GetEntry(), 30s);
-        GetSpellHistory()->AnnounceToSpectators(spellData.SpellId, 30 * IN_MILLISECONDS);
+        GetSpellHistory()->AnnounceToSpectators(SpellHistory::SpellCooldownKey{ uint32(spellData.SpellId), 0 },
+            30 * IN_MILLISECONDS);
 
         WorldPacket data(SMSG_ITEM_COOLDOWN, 12);
         data << pItem->GetGUID();
@@ -11998,6 +12078,35 @@ void Player::ApplyEquipCooldown(Item* pItem)
         for (uint8 effect = 0; effect < MAX_SPELL_ITEM_ENCHANTMENT_EFFECTS; ++effect)
             if (enchantment->type[effect] == ITEM_ENCHANTMENT_TYPE_EQUIP_SPELL && enchantment->spellid[effect])
                 applyProcCooldown(enchantment->spellid[effect]);
+
+        // use-spell enchantments are not listed in the item template spell list either
+        for (uint8 effect = 0; effect < MAX_SPELL_ITEM_ENCHANTMENT_EFFECTS; ++effect)
+        {
+            if (enchantment->type[effect] != ITEM_ENCHANTMENT_TYPE_USE_SPELL || !enchantment->spellid[effect])
+                continue;
+
+            SpellInfo const* spellInfo = sSpellMgr->GetSpellInfo(enchantment->spellid[effect]);
+            if (!spellInfo)
+                continue;
+
+            // same floor as an item template on-use spell: no cooldown for an insignificant spell cooldown
+            if (spellInfo->RecoveryTime <= 3000 && spellInfo->CategoryRecoveryTime <= 3000)
+                continue;
+
+            // never shorten a longer cooldown this item entry already has
+            if (GetSpellHistory()->HasCooldown(spellInfo->Id, pItem->GetEntry())
+                && GetSpellHistory()->GetRemainingCooldown(spellInfo, pItem->GetEntry()) > 30 * IN_MILLISECONDS)
+                continue;
+
+            GetSpellHistory()->AddCooldown(spellInfo->Id, pItem->GetEntry(), 30s, true);
+            GetSpellHistory()->AnnounceToSpectators(SpellHistory::SpellCooldownKey{ spellInfo->Id, pItem->GetEntry() },
+                30 * IN_MILLISECONDS);
+
+            WorldPacket data(SMSG_ITEM_COOLDOWN, 12);
+            data << pItem->GetGUID();
+            data << uint32(spellInfo->Id);
+            SendDirectMessage(&data);
+        }
     }
 }
 
@@ -12633,6 +12742,15 @@ void Player::SummonIfPossible(bool agree, ObjectGuid summoner_guid)
     if (m_summon_expire < GameTime::GetGameTime().count())
         return;
 
+    // The summoner's instance may have been reset since the request: don't drop the player at its spot in a fresh copy
+    MapEntry const* mapEntry = sMapStore.LookupEntry(m_summon_mapid);
+    if (mapEntry && mapEntry->IsDungeon() && SummonInstanceId != sInstanceSaveMgr->PlayerGetDestinationInstanceId(this, m_summon_mapid, GetDifficulty(mapEntry->IsRaid())))
+    {
+        m_summon_expire = 0;
+        SendTransferAborted(m_summon_mapid, TRANSFER_ABORT_NOT_FOUND);
+        return;
+    }
+
     // drop flag at summon
     // this code can be reached only when GM is summoning player who carries flag, because player should be immune to summoning spells when he carries flag
     if (Battleground* bg = GetBattleground())
@@ -12642,7 +12760,18 @@ void Player::SummonIfPossible(bool agree, ObjectGuid summoner_guid)
 
     UpdateAchievementCriteria(ACHIEVEMENT_CRITERIA_TYPE_ACCEPTED_SUMMONINGS, 1);
 
-    TeleportTo(m_summon_mapid, m_summon_x, m_summon_y, m_summon_z, GetOrientation(), 0, ObjectAccessor::FindPlayer(summoner_guid));
+    TeleportTo(m_summon_mapid, m_summon_x, m_summon_y, m_summon_z, GetOrientation(), 0, ObjectAccessor::FindPlayer(summoner_guid), false, SummonInstanceId);
+}
+
+void Player::CancelSummonTo(uint32 mapId, uint32 instanceId)
+{
+    if (m_summon_mapid != mapId || SummonInstanceId != instanceId || m_summon_expire < GameTime::GetGameTime().count())
+        return;
+
+    m_summon_expire = 0;
+
+    WorldPacket data(SMSG_SUMMON_CANCEL, 0);
+    SendDirectMessage(&data);
 }
 
 void Player::RemoveItemDurations(Item* item)
@@ -13216,6 +13345,11 @@ void Player::OnMoveLanding()
         _rootAcked = true;
 }
 
+void Player::SetPendingKnockback(Optional<uint32> counter)
+{
+    _pendingKnockbackCounter = counter;
+}
+
 bool Player::IsRootEnforced() const
 {
     if (!IsImmobilizedState())
@@ -13252,6 +13386,10 @@ void Player::SetClientControl(Unit* target, bool allowMove, bool packetOnly /*= 
     if (packetOnly)
         return;
 
+    if (!allowMove)
+        if (Player* player = target->ToPlayer())
+            player->StopClientMovement();
+
     if (this != target)
         SetViewpoint(target, allowMove);
 
@@ -13279,6 +13417,31 @@ void Player::SetClientControl(Unit* target, bool allowMove, bool packetOnly /*= 
         }
         else
             target->SetControlled(false, UNIT_STATE_ROOT);
+    }
+}
+
+// A client that loses control of a player stops it: it clears the moving and turning flags, not the ones for swimming,
+// flying and so on. The server has to do the same: it ignores the packets of a charmed, feared or confused player.
+void Player::StopClientMovement()
+{
+    uint32 flags = MOVEMENTFLAG_MASK_MOVING_OR_TURN;
+
+    bool const onSpline = !movespline->Finalized();
+    if (onSpline) // these two belong to the spline, which clears them when it ends
+        flags &= ~(MOVEMENTFLAG_FORWARD | MOVEMENTFLAG_BACKWARD);
+
+    if (!HasUnitMovementFlag(flags))
+        return;
+
+    RemoveUnitMovementFlag(flags);
+
+    // Other clients keep moving the player until they are told; the start of a spline already tells them.
+    // Not SendMovementFlagUpdate, which skips rooted units: a rooted player can turn, and no moving flag is left here
+    if (!onSpline && IsInWorld())
+    {
+        WorldPacket data;
+        BuildHeartBeatMsg(&data);
+        SendMessageToSet(&data, false);
     }
 }
 
@@ -13310,7 +13473,7 @@ void Player::ResyncCanFlyToClient()
     if (!_pendingCanFlyResync || GetClientControlling() != this)
         return;
 
-    // a queued fear/confuse keeps the client out of control even without its unit flag
+    // a queued fear/confuse keeps the client out of control as well
     if (HasUnitState(UNIT_STATE_FLEEING | UNIT_STATE_CONFUSED))
         return;
 
@@ -13686,7 +13849,8 @@ bool Player::CanCaptureTowerPoint() const
            );
 }
 
-uint32 Player::GetBarberShopCost(uint8 newhairstyle, uint8 newhaircolor, uint8 newfacialhair, BarberShopStyleEntry const* newSkin)
+uint32 Player::GetBarberShopCost(BarberShopStyleEntry const* newHairStyle, uint8 newHairColor,
+                                 BarberShopStyleEntry const* newFacialHair, BarberShopStyleEntry const* newSkin) const
 {
     uint8 level = GetLevel();
 
@@ -13698,7 +13862,8 @@ uint32 Player::GetBarberShopCost(uint8 newhairstyle, uint8 newhaircolor, uint8 n
     uint8 facialhair = GetByteValue(PLAYER_BYTES_2, 0);
     uint8 skincolor = GetByteValue(PLAYER_BYTES, 0);
 
-    if ((hairstyle == newhairstyle) && (haircolor == newhaircolor) && (facialhair == newfacialhair) && (!newSkin || (newSkin->hair_id == skincolor)))
+    if ((hairstyle == newHairStyle->hair_id) && (haircolor == newHairColor) && (facialhair == newFacialHair->hair_id) &&
+        (!newSkin || (newSkin->hair_id == skincolor)))
         return 0;
 
     GtBarberShopCostBaseEntry const* bsc = sGtBarberShopCostBaseStore.LookupEntry(level - 1);
@@ -13706,21 +13871,47 @@ uint32 Player::GetBarberShopCost(uint8 newhairstyle, uint8 newhaircolor, uint8 n
     if (!bsc)                                                // shouldn't happen
         return 0xFFFFFFFF;
 
-    float cost = 0;
+    // The client rounds the base cost, then each part on its own, to the nearest copper (half to even)
+    float const baseCost = std::nearbyint(bsc->cost);
+    auto partCost = [baseCost](float costModifier) { return uint32(std::nearbyint(baseCost * costModifier)); };
 
-    if (hairstyle != newhairstyle)
-        cost += bsc->cost;                                  // full price
+    uint32 cost = 0;
 
-    if ((haircolor != newhaircolor) && (hairstyle == newhairstyle))
-        cost += bsc->cost * 0.5f;                           // +1/2 of price
+    if (hairstyle != newHairStyle->hair_id)
+        cost += partCost(newHairStyle->costModifier);
+    else if (haircolor != newHairColor)
+        cost += partCost(0.5f);                             // colour only: half price
 
-    if (facialhair != newfacialhair)
-        cost += bsc->cost * 0.75f;                          // +3/4 of price
+    if (facialhair != newFacialHair->hair_id)
+        cost += partCost(newFacialHair->costModifier);
 
     if (newSkin && skincolor != newSkin->hair_id)
-        cost += bsc->cost * 0.75f;                          // +5/6 of price
+        cost += partCost(newSkin->costModifier);
 
-    return uint32(cost);
+    return cost;
+}
+
+uint32 Player::GetBarberShopCost(uint8 newhairstyle, uint8 newhaircolor, uint8 newfacialhair,
+                                 BarberShopStyleEntry const* newSkin) const
+{
+    BarberShopStyleEntry const* newHairStyle = nullptr;
+    BarberShopStyleEntry const* newFacialHair = nullptr;
+
+    for (BarberShopStyleEntry const* style : sBarberShopStyleStore)
+    {
+        if (style->race != getRace() || style->gender != getGender())
+            continue;
+
+        if (style->type == 0 && style->hair_id == newhairstyle)
+            newHairStyle = style;
+        else if (style->type == 2 && style->hair_id == newfacialhair)
+            newFacialHair = style;
+    }
+
+    if (!newHairStyle || !newFacialHair)
+        return 0xFFFFFFFF;
+
+    return GetBarberShopCost(newHairStyle, newhaircolor, newFacialHair, newSkin);
 }
 
 void Player::InitGlyphsForLevel()
@@ -14043,7 +14234,7 @@ LootItem* Player::StoreLootItem(uint8 lootSlot, Loot* loot, InventoryResult& msg
         if (!item->freeforall)
             item->is_looted = true;
 
-        --loot->unlootedCount;
+        loot->LowerUnlootedCount(*item);
 
         SendNewItem(newitem, uint32(item->count), false, false, true);
         UpdateLootAchievements(item, loot);
@@ -14340,24 +14531,27 @@ void Player::HandleFall(MovementInfo const& movementInfo)
     // calculate total z distance of the fall
     float z_diff = m_lastFallZ - movementInfo.pos.GetPositionZ();
 
-    // A glitched start height must not count more than the reported fall time allows. Starts set server side
-    // (spline falls, vehicle exits, teleports) and transport falls (moving frame) keep the plain height difference.
+    // A glitched start height must not count more than the fall time allows: the longer of the client's fall
+    // timer and the time since the server received the start. Starts set server side (spline falls, vehicle exits,
+    // teleports) and transport falls (moving frame) keep the plain height difference.
     if (m_lastFallFromClient && !movementInfo.HasMovementFlag(MOVEMENTFLAG_ONTRANSPORT) &&
         !m_movementInfo.HasMovementFlag(MOVEMENTFLAG_ONTRANSPORT))
     {
+        uint32 const fallTime = std::max(movementInfo.fallTime, getMSTimeDiff(_lastFallServerTime, getMSTime()));
+
         // m_movementInfo is the previous packet here, since relocation runs after HandleFall. zspeed is positive
         // downwards (knockbacks send -speedZ); an upward start is ignored, which can only loosen the bound.
         float startSpeed = 0.0f;
         if (m_movementInfo.HasMovementFlag(MOVEMENTFLAG_FALLING) && m_movementInfo.jump.zspeed > 0.0f)
             startSpeed = m_movementInfo.jump.zspeed;
 
-        float maxFallDist = Movement::computeFallElevation(Movement::MSToSec(movementInfo.fallTime) + FALL_TIME_TOLERANCE,
+        float maxFallDist = Movement::computeFallElevation(Movement::MSToSec(fallTime) + FALL_TIME_TOLERANCE,
             false, startSpeed) + FALL_DIST_TOLERANCE;
 
         if (z_diff > maxFallDist)
         {
             LOG_DEBUG("entities.player", "Player::HandleFall: {} fall height {} capped to {} (fallTime {})",
-                GetGUID().ToString(), z_diff, maxFallDist, movementInfo.fallTime);
+                GetGUID().ToString(), z_diff, maxFallDist, fallTime);
             z_diff = maxFallDist;
         }
     }
@@ -14400,6 +14594,11 @@ void Player::HandleFall(MovementInfo const& movementInfo)
         if (IsAlive() && final_damage < original_health)
             UpdateAchievementCriteria(ACHIEVEMENT_CRITERIA_TYPE_FALL_WITHOUT_DYING, uint32(z_diff * 100));
     }
+}
+
+bool Player::IsFallingByClient() const
+{
+    return _clientFallSplineId == movespline->GetId();
 }
 
 void Player::CheckAllAchievementCriteria()
@@ -15755,6 +15954,10 @@ void Player::ActivateSpec(uint8 spec)
             {
                 RemoveAurasDueToSpell(glyphEntry->SpellId);
                 removedSpecAuras.insert(glyphEntry->SpellId);
+
+                // Send packet to properly handle client-side spell tooltips
+                if (std::ranges::find(m_Glyphs[spec], glyphId) == std::ranges::end(m_Glyphs[spec]))
+                    SendLearnPacket(glyphEntry->SpellId, false);
             }
 
     // xinef: set active spec as new one
@@ -15816,6 +16019,10 @@ void Player::ActivateSpec(uint8 spec)
             {
                 if (GlyphPropertiesEntry const* glyphEntry = sGlyphPropertiesStore.LookupEntry(glyphId))
                 {
+                    // Send packet to properly handle client-side spell tooltips
+                    if (std::ranges::find(m_Glyphs[oldSpec], glyphId) == std::ranges::end(m_Glyphs[oldSpec]))
+                        SendLearnPacket(glyphEntry->SpellId, true);
+
                     CastSpell(this, glyphEntry->SpellId, TriggerCastFlags(TRIGGERED_FULL_MASK & ~(TRIGGERED_IGNORE_SHAPESHIFT | TRIGGERED_IGNORE_CASTER_AURASTATE)));
                     removedSpecAuras.erase(glyphEntry->SpellId);
                 }
@@ -16002,7 +16209,7 @@ void Player::SetIsSpectator(bool on)
         SetUnitFlag(UNIT_FLAG_NON_ATTACKABLE);
         if (HasByteFlag(UNIT_FIELD_BYTES_2, 1, UNIT_BYTE2_FLAG_FFA_PVP))
         {
-            RemoveByteFlag(UNIT_FIELD_BYTES_2, 1, UNIT_BYTE2_FLAG_FFA_PVP);
+            SetPvPStateFlag(UNIT_BYTE2_FLAG_FFA_PVP, false);
             sScriptMgr->OnPlayerFfaPvpStateUpdate(this, false);
         }
         ResetContestedPvP();
@@ -16027,7 +16234,7 @@ void Player::SetIsSpectator(bool on)
             {
                 if (!HasByteFlag(UNIT_FIELD_BYTES_2, 1, UNIT_BYTE2_FLAG_FFA_PVP))
                 {
-                    SetByteFlag(UNIT_FIELD_BYTES_2, 1, UNIT_BYTE2_FLAG_FFA_PVP);
+                    SetPvPStateFlag(UNIT_BYTE2_FLAG_FFA_PVP, true);
                     sScriptMgr->OnPlayerFfaPvpStateUpdate(this, true);
 
                 }
@@ -16902,13 +17109,12 @@ std::string Player::GetPlayerName()
     return "|Hplayer:" + name + "|h" + color + name + "|h|r";
 }
 
-void Player::SetSummonPoint(uint32 mapid, float x, float y, float z, uint32 delay /*= 0*/, bool asSpectator /*= false*/)
+void Player::SetSummonPoint(WorldObject const* summoner, uint32 delay /*= 0*/, bool asSpectator /*= false*/)
 {
     m_summon_expire = GameTime::GetGameTime().count() + (delay ? delay : MAX_PLAYER_SUMMON_DELAY);
-    m_summon_mapid = mapid;
-    m_summon_x = x;
-    m_summon_y = y;
-    m_summon_z = z;
+    m_summon_mapid = summoner->GetMapId();
+    SummonInstanceId = summoner->GetInstanceId();
+    summoner->GetPosition(m_summon_x, m_summon_y, m_summon_z);
     m_summon_asSpectator = asSpectator;
 }
 

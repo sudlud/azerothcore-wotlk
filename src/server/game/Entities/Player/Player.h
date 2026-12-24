@@ -23,17 +23,17 @@
 #include "CharacterCache.h"
 #include "CharmInfo.h"
 #include "CinematicMgr.h"
-#include "DBCStores.h"
 #include "DatabaseEnvFwd.h"
+#include "DBCStores.h"
 #include "EnumFlag.h"
 #include "GameTime.h"
 #include "GroupReference.h"
 #include "InstanceSaveMgr.h"
 #include "Item.h"
 #include "MapReference.h"
-#include "ObjectMgr.h"
 #include "Optional.h"
 #include "PetDefines.h"
+#include "PlayerDefines.h"
 #include "PlayerSettings.h"
 #include "PlayerTaxi.h"
 #include "QuestDef.h"
@@ -46,6 +46,7 @@
 #include <string>
 #include <vector>
 
+struct AreaTrigger;
 struct CreatureTemplate;
 struct Mail;
 struct TrainerSpell;
@@ -548,9 +549,10 @@ enum MirrorTimerType
 {
     FATIGUE_TIMER      = 0,
     BREATH_TIMER       = 1,
-    FIRE_TIMER         = 2
+    FEIGN_DEATH_TIMER  = 2,
+    FIRE_TIMER         = 3  // lava damage interval, the client has no bar for it
 };
-#define MAX_TIMERS      3
+#define MAX_TIMERS      4
 #define DISABLED_MIRROR_TIMER   -1
 
 // 2^n values
@@ -738,15 +740,6 @@ struct EquipmentSet
 
 typedef std::map<uint32, EquipmentSet> EquipmentSets;
 
-struct ItemPosCount
-{
-    ItemPosCount(uint16 _pos, uint32 _count) : pos(_pos), count(_count) {}
-    [[nodiscard]] bool isContainedIn(std::vector<ItemPosCount> const& vec) const;
-    uint16 pos;
-    uint32 count;
-};
-typedef std::vector<ItemPosCount> ItemPosCountVec;
-
 struct SavedItem
 {
     Item* item;
@@ -784,13 +777,6 @@ enum InstanceResetWarningType
     RAID_INSTANCE_EXPIRED           = 5
 };
 
-enum InstanceResetFailureReason : uint32
-{
-    INSTANCE_RESET_FAILED         = 0, // Cannot reset %s.  There are players still inside the instance.
-    INSTANCE_RESET_FAILED_OFFLINE = 1, // Cannot reset %s.  There are players offline in your party.
-    INSTANCE_RESET_FAILED_ZONING  = 2, // Cannot reset %s.  There are players in your party attempting to zone into an instance.
-};
-
 class InstanceSave;
 
 enum RestFlag
@@ -811,18 +797,6 @@ enum TeleportToOptions
     TELE_TO_WITH_PET            = 0x40,
     TELE_TO_NOT_LEAVE_TAXI      = 0x80,
     TELE_TO_TRANSPORT_TELEPORT  = 0x100 // the transport itself teleports (same map): the passenger offsets are already right
-};
-
-/// Type of environmental damages
-enum EnviromentalDamage
-{
-    DAMAGE_EXHAUSTED = 0,
-    DAMAGE_DROWNING  = 1,
-    DAMAGE_FALL      = 2,
-    DAMAGE_LAVA      = 3,
-    DAMAGE_SLIME     = 4,
-    DAMAGE_FIRE      = 5,
-    DAMAGE_FALL_TO_VOID = 6                                 // custom case for fall without durability loss
 };
 
 enum PlayerChatTag
@@ -1099,17 +1073,19 @@ public:
         SetFloatValue(UNIT_FIELD_COMBATREACH, scale * DEFAULT_COMBAT_REACH);
     }
 
-    bool TeleportTo(uint32 mapid, float x, float y, float z, float orientation, uint32 options = 0, Unit* target = nullptr, bool newInstance = false);
-    bool TeleportTo(WorldLocation const& loc, uint32 options = 0, Unit* target = nullptr)
+    // instanceId: the dungeon copy the destination must still be in when the client finishes loading (0: any)
+    bool TeleportTo(uint32 mapid, float x, float y, float z, float orientation, uint32 options = 0, Unit* target = nullptr, bool newInstance = false, uint32 instanceId = 0);
+    bool TeleportTo(WorldLocation const& loc, uint32 options = 0, Unit* target = nullptr, uint32 instanceId = 0)
     {
-        return TeleportTo(loc.GetMapId(), loc.GetPositionX(), loc.GetPositionY(), loc.GetPositionZ(), loc.GetOrientation(), options, target);
+        return TeleportTo(loc.GetMapId(), loc.GetPositionX(), loc.GetPositionY(), loc.GetPositionZ(), loc.GetOrientation(), options, target, false, instanceId);
     }
     bool TeleportToEntryPoint();
 
-    void SetSummonPoint(uint32 mapid, float x, float y, float z, uint32 delay = 0, bool asSpectator = false);
+    void SetSummonPoint(WorldObject const* summoner, uint32 delay = 0, bool asSpectator = false);
     [[nodiscard]] bool IsSummonAsSpectator() const;
     void SetSummonAsSpectator(bool on) { m_summon_asSpectator = on; }
     void SummonIfPossible(bool agree, ObjectGuid summoner_guid);
+    void CancelSummonTo(uint32 mapId, uint32 instanceId);
     [[nodiscard]] time_t GetSummonExpireTimer() const { return m_summon_expire; }
 
     bool Create(ObjectGuid::LowType guidlow, CharacterCreateInfo* createInfo);
@@ -1149,7 +1125,15 @@ public:
     [[nodiscard]] uint8 GetChatTag() const;
     std::string autoReplyMsg;
 
-    uint32 GetBarberShopCost(uint8 newhairstyle, uint8 newhaircolor, uint8 newfacialhair, BarberShopStyleEntry const* newSkin = nullptr);
+    // Barber shop price as the client shows it: each changed part is priced by its style's cost modifier and rounded.
+    // newHairStyle and newFacialHair must not be null; a null newSkin leaves the skin colour out of the price
+    uint32 GetBarberShopCost(BarberShopStyleEntry const* newHairStyle, uint8 newHairColor,
+                             BarberShopStyleEntry const* newFacialHair,
+                             BarberShopStyleEntry const* newSkin = nullptr) const;
+    // Same, with the hair and facial hair styles given by their data for the player's race and gender;
+    // returns 0xFFFFFFFF when the race and gender have no such style
+    uint32 GetBarberShopCost(uint8 newhairstyle, uint8 newhaircolor, uint8 newfacialhair,
+                             BarberShopStyleEntry const* newSkin = nullptr) const;
 
     PlayerSocial* GetSocial() { return m_social; }
 
@@ -1567,6 +1551,7 @@ public:
     [[nodiscard]] bool HasQuestForGO(int32 GOId) const;
     [[nodiscard]] bool HasQuest(uint32 questId) const;
     void UpdateForQuestWorldObjects();
+    [[nodiscard]] bool CanItemAffectWorldObjects(uint32 itemId) const;
     [[nodiscard]] bool CanShareQuest(uint32 quest_id) const;
 
     void SendQuestComplete(uint32 quest_id);
@@ -1636,6 +1621,7 @@ public:
     void RegenerateHealth();
     void setRegenTimerCount(uint32 time) {m_regenTimerCount = time;}
     void setWeaponChangeTimer(uint32 time) {m_weaponChangeTimer = time;}
+    void RestartRangedTimer();
 
     [[nodiscard]] uint32 GetMoney() const { return GetUInt32Value(PLAYER_FIELD_COINAGE); }
     bool ModifyMoney(int32 amount, bool sendError = true);
@@ -1989,7 +1975,6 @@ public:
     void GetDodgeFromAgility(float& diminishing, float& nondiminishing);
     [[nodiscard]] float GetMissPercentageFromDefence() const;
     float GetSpellCritFromIntellect();
-    float OCTRegenHPPerSpirit();
     float OCTRegenMPPerSpirit();
     [[nodiscard]] float GetRatingMultiplier(CombatRating cr) const;
     [[nodiscard]] float GetRatingBonusValue(CombatRating cr) const;
@@ -2036,6 +2021,7 @@ public:
     void SendAttackSwingDeadTarget();
     void SendAttackSwingNotInRange();
     void SendAttackSwingBadFacingAttack();
+    void ResetSwingErrorMsg() { m_swingErrorMsg = 0; } ///< A new attack reports its first failed swing again
     void SendAutoRepeatCancel(Unit* target);
     void SendExplorationExperience(uint32 Area, uint32 Experience);
 
@@ -2067,7 +2053,11 @@ public:
     uint32 GetResurrectionSpellId();
     void ResurrectPlayer(float restore_percent, bool applySickness = false);
     void BuildPlayerRepop();
+    void SendPreResurrect() const;
     void RepopAtGraveyard();
+    // The graveyard a release leads to; callHook: let OnPlayerBeforeChooseGraveyard redirect it
+    [[nodiscard]] GraveyardStruct const* GetReleaseGraveyard(bool callHook = true);
+    void SendDeathReleaseLoc(GraveyardStruct const& graveyard) const;
     [[nodiscard]] bool IsGhouled() const;
     void RemoveGhoul();
 
@@ -2085,9 +2075,11 @@ public:
     {
         StopMirrorTimer(FATIGUE_TIMER);
         StopMirrorTimer(BREATH_TIMER);
-        StopMirrorTimer(FIRE_TIMER);
+        StopMirrorTimer(FEIGN_DEATH_TIMER);
+        m_MirrorTimer[FIRE_TIMER] = DISABLED_MIRROR_TIMER;
     }
-    bool IsMirrorTimerActive(MirrorTimerType type) { return m_MirrorTimer[type] == getMaxTimer(type); }
+    void UpdateFeignDeathTimer();
+    [[nodiscard]] bool IsMirrorTimerActive(MirrorTimerType type) const;
 
     bool CanJoinConstantChannelInZone(ChatChannelsEntry const* channel, AreaTableEntry const* zone);
 
@@ -2118,6 +2110,7 @@ public:
     void learnSkillRewardedSpells(uint32 id, uint32 value);
 
     WorldLocation& GetTeleportDest() { return teleportStore_dest; }
+    [[nodiscard]] uint32 GetTeleportDestInstanceId() const { return _teleportDestInstanceId; }
     [[nodiscard]] bool IsBeingTeleported() const { return mSemaphoreTeleport_Near != 0 || mSemaphoreTeleport_Far != 0; }
     [[nodiscard]] bool IsBeingTeleportedNear() const { return mSemaphoreTeleport_Near != 0; }
     [[nodiscard]] bool IsBeingTeleportedFar() const { return mSemaphoreTeleport_Far != 0; }
@@ -2382,13 +2375,18 @@ public:
         m_lastFallTime = time;
         m_lastFallZ = z;
         m_lastFallFromClient = false;
+        _lastFallServerTime = getMSTime();
+        _clientFallSplineId.reset();
     }
     void HandleFall(MovementInfo const& movementInfo);
+    // The client's last movement status was falling, and no server spline has moved the player since
+    [[nodiscard]] bool IsFallingByClient() const;
 
     [[nodiscard]] bool canFlyInZone(uint32 mapid, uint32 zone, SpellInfo const* bySpell);
 
     void SetClientControl(Unit* target, bool allowMove, bool packetOnly = false);
 
+    void StopClientMovement();
     void SetMover(Unit* target);
 
     void SetSeer(WorldObject* target) { m_seer = target; }
@@ -2701,6 +2699,13 @@ public:
 
     void SetMapChangeOrderCounter() { _mapChangeOrderCounter = GetSession()->GetOrderCounter(); }
     uint32 GetMapChangeOrderCounter() { return _mapChangeOrderCounter; }
+    [[nodiscard]] uint32 GetNearTeleportAckCounter() const { return _nearTeleportAckCounter; }
+    static constexpr time_t NEAR_TELEPORT_ACK_TIMEOUT = 10; // seconds
+    void UpdateNearTeleportTimeout();
+    // A teleport is pending, or the server finished a near teleport the client has not acked yet
+    [[nodiscard]] bool IsAwaitingTeleportAck() const { return IsBeingTeleported() || _nearTeleportAckOverdue; }
+    [[nodiscard]] bool IsNearTeleportAckOverdue() const { return _nearTeleportAckOverdue; }
+    void SetNearTeleportAckOverdue(bool overdue) { _nearTeleportAckOverdue = overdue; }
 
     static constexpr uint32 ROOT_ACK_GRACE_MS = 1000;
     static constexpr uint32 ROOT_LANDING_GRACE_MS = 5000;
@@ -2711,6 +2716,8 @@ public:
     [[nodiscard]] bool MatchesPendingRoot(uint32 counter) const { return _pendingRootCounter == counter; }
     [[nodiscard]] bool MatchesPendingUnroot(uint32 counter) const { return _pendingUnrootCounter == counter; }
     void ClearPendingUnroot() { _pendingUnrootCounter.reset(); }
+    void SetPendingKnockback(Optional<uint32> counter);
+    [[nodiscard]] bool MatchesPendingKnockback(uint32 counter) const { return _pendingKnockbackCounter == counter; }
     [[nodiscard]] bool IsRootEnforced() const;
 
     /*********************************************************/
@@ -2847,7 +2854,7 @@ protected:
     /***              ENVIRONMENTAL SYSTEM                 ***/
     /*********************************************************/
     void HandleSobering();
-    void SendMirrorTimer(MirrorTimerType Type, uint32 MaxValue, uint32 CurrentValue, int32 Regen);
+    void SendMirrorTimer(MirrorTimerType Type, uint32 MaxValue, uint32 CurrentValue, int32 Regen, uint32 SpellId = 0);
     void StopMirrorTimer(MirrorTimerType Type);
     void HandleDrowning(uint32 time_diff);
     int32 getMaxTimer(MirrorTimerType timer);
@@ -2946,6 +2953,7 @@ protected:
 
     uint32 m_drunkTimer;
     uint32 m_weaponChangeTimer;
+    bool RangedTimerRestartPending = false; // a weapon was put into a hand
 
     uint32 m_zoneUpdateId;
     uint32 m_zoneUpdateTimer;
@@ -2994,6 +3002,7 @@ protected:
     // Player summoning
     time_t m_summon_expire;
     uint32 m_summon_mapid;
+    uint32 SummonInstanceId;
     float  m_summon_x;
     float  m_summon_y;
     float  m_summon_z;
@@ -3050,6 +3059,8 @@ private:
     uint32 m_lastFallTime;
     float  m_lastFallZ;
     bool   m_lastFallFromClient;
+    uint32 _lastFallServerTime = 0;
+    Optional<uint32> _clientFallSplineId;
 
     int32 m_MirrorTimer[MAX_TIMERS];
     uint8 m_MirrorTimerFlags;
@@ -3059,6 +3070,7 @@ private:
     // Current teleport data
     WorldLocation teleportStore_dest;
     uint32 teleportStore_options;
+    uint32 _teleportDestInstanceId;
     time_t mSemaphoreTeleport_Near;
     time_t mSemaphoreTeleport_Far;
 
@@ -3101,6 +3113,7 @@ private:
     Optional<float> _farSightDistance = { };
 
     bool _wasOutdoor;
+    bool _worldObjectUpdatePending = false;
 
     PlayerSettingMap m_charSettingsMap;
 
@@ -3111,11 +3124,14 @@ private:
     Optional<bool> _pendingCanFlyResync = { };
     Optional<SystemTimePoint> _executingCastRequestQueuedTime = { };
     uint32 _mapChangeOrderCounter;
+    uint32 _nearTeleportAckCounter = 0;
+    bool _nearTeleportAckOverdue = false;
     Optional<uint32> _rootAppliedTime;
     Optional<uint32> _rootLandingGraceStartTime;
     Optional<uint32> _pendingRootCounter;
     Optional<uint32> _pendingUnrootCounter;
     bool _rootAcked = false;
+    Optional<uint32> _pendingKnockbackCounter;
 
     // Defers zone channel changes during taxi flights, so a path zig-zagging between zones swaps channels at most once
     int32 _suppressZoneChannelChangesTimer;
